@@ -28,6 +28,7 @@ import { useKeepAwake } from "expo-keep-awake";
 import { router, useFocusEffect } from "expo-router";
 
 import { HealthCarHeader } from "@/components/HealthCarHeader";
+import { DtcTestSuiteModal } from "../../components/DtcTestSuiteModal";
 import { FuelChart } from "../../components/FuelChart";
 import { ScreenContainer } from "../../components/screen-container";
 
@@ -35,6 +36,7 @@ import * as Notifications from 'expo-notifications';
 import RNBluetoothClassic from "react-native-bluetooth-classic";
 import { useApp } from '../../contexts/AppContext';
 import { useAuth } from '../../contexts/AuthContext';
+import { DEV_MODE_STORAGE_KEY, parseDtcResponse } from "../../utils/dtcParser";
 
 import {
   atualizarDistanciaSessaoLocal,
@@ -83,6 +85,7 @@ export default function HomeScreen() {
   const [batteryStatus, setBatteryStatus] = useState("batDesconhecido");
 
   const [devMode, setDevMode] = useState(false);
+  const [showDtcSuite, setShowDtcSuite] = useState(false);
   const [dbStatus, setDbStatus] = useState<'ok' | 'error'>('ok');
   const [xrayLogs, setXrayLogs] = useState<{time: string, msg: string, type: 'info'|'success'|'error'|'warn'}[]>([]);
 
@@ -151,8 +154,9 @@ export default function HomeScreen() {
     if (tapCount.current === 7) {
       setDevMode(prev => {
         const nextState = !prev;
+        AsyncStorage.setItem(DEV_MODE_STORAGE_KEY, nextState ? '1' : '0').catch(() => {});
         showPill(nextState ? t('modoDevAtivado') : t('modoDevDesativado'), "info");
-        if (nextState) logXRay("Debug Session Started.", "warn");
+        if (nextState) logXRay("Debug Session Started (Admin / H01 Unlocked).", "warn");
         return nextState;
       });
       tapCount.current = 0;
@@ -162,6 +166,7 @@ export default function HomeScreen() {
   useEffect(() => {
     ref_sessaoId.current = null;
     setIsActive(false);
+    AsyncStorage.setItem(DEV_MODE_STORAGE_KEY, '0').catch(() => {});
     async function setupApp() {
       try {
         if (!user?.uid || isAccountLoading) return;
@@ -282,17 +287,10 @@ export default function HomeScreen() {
 
   function contarErrosDTC(response: string): number {
     if (!response) return glob_faultsCount;
-    const clean = String(response).replace(/[\s\r\n>]/g, "").toUpperCase();
-    if (clean.includes("NODATA") || clean.includes("ERROR") || clean.includes("SEARCHING") || clean.includes("TIMEOUT")) return glob_faultsCount;
-
-    const idx = clean.indexOf("43");
-    if (idx === -1) return glob_faultsCount;
-
-    const hexData = clean.substring(idx + 2);
-    if (hexData.length < 2) return glob_faultsCount;
-
-    const count = parseInt(hexData.substring(0, 2), 16);
-    return isNaN(count) ? glob_faultsCount : count;
+    const parsed = parseDtcResponse(String(response));
+    if (parsed.status === 'OK') return parsed.codes.length;
+    if (parsed.status === 'NO_DATA') return 0;
+    return glob_faultsCount;
   }
 
   async function verificarFalhasEcu(notificarSeSubir = false) {
@@ -897,18 +895,71 @@ export default function HomeScreen() {
 
         {/* TELA DE RAIO-X DO SISTEMA (Aparece apenas no Modo Dev - 7 toques no topo) */}
         {devMode && (
-          <View style={{ marginTop: 20, marginBottom: 20 }}>
+          <View style={{ marginTop: 20, marginBottom: 20, marginHorizontal: 20 }}>
             <View style={styles.xrayHeader}>
               <MaterialCommunityIcons name="monitor-dashboard" size={16} color="#00B4FF" />
               <Text style={styles.xrayTitle}>{t('raioXSistema')}</Text>
             </View>
-            <ScrollView style={styles.xrayScroll} nestedScrollEnabled={true}>
+            <ScrollView style={[styles.xrayScroll, { maxHeight: 170 }]} nestedScrollEnabled={true}>
               {xrayLogs.map((log, i) => (
                 <Text key={i} style={[styles.xrayText, log.type === 'error' ? { color: '#FF3D57' } : log.type === 'success' ? { color: '#00E676' } : log.type === 'warn' ? { color: '#FFB300' } : { color: '#475569' }]}>
                   [{log.time}] {log.msg}
                 </Text>
               ))}
             </ScrollView>
+
+            {/* Ferramentas Administrativas liberadas junto ao Raio-X (H01) */}
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+              <Pressable
+                onPress={() => {
+                  logXRay('Abrindo Bateria de Testes DTC (Simulador H01)...', 'info');
+                  setShowDtcSuite(true);
+                }}
+                style={({ pressed }) => [
+                  {
+                    flex: 1,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    backgroundColor: '#00B4FF',
+                    paddingVertical: 12,
+                    paddingHorizontal: 10,
+                    borderRadius: 12,
+                  },
+                  pressed && { opacity: 0.8 },
+                ]}
+              >
+                <MaterialCommunityIcons name="flask-outline" size={17} color="#04131A" />
+                <Text style={{ color: '#04131A', fontSize: 11, fontWeight: '800' }}>
+                  Bateria de Testes DTC
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => router.push('/scanner' as any)}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    backgroundColor: cardColor,
+                    borderWidth: 1,
+                    borderColor: '#00B4FF',
+                    paddingVertical: 12,
+                    paddingHorizontal: 12,
+                    borderRadius: 12,
+                  },
+                  pressed && { opacity: 0.8 },
+                ]}
+              >
+                <MaterialIcons name="center-focus-weak" size={17} color="#00B4FF" />
+                <Text style={{ color: '#00B4FF', fontSize: 11, fontWeight: '700' }}>
+                  Scanner
+                </Text>
+              </Pressable>
+            </View>
           </View>
         )}
       </ScrollView>
@@ -970,6 +1021,8 @@ export default function HomeScreen() {
           </Pressable>
         </Pressable>
       </Modal>
+
+      <DtcTestSuiteModal visible={showDtcSuite} onClose={() => setShowDtcSuite(false)} />
     </ScreenContainer>
   );
 }

@@ -1,12 +1,15 @@
 import { MaterialCommunityIcons, MaterialIcons } from '@expo/vector-icons';
-import { router } from 'expo-router';
-import { useState } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { router, useFocusEffect } from 'expo-router';
+import { useCallback, useState } from 'react';
 import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { ScreenContainer } from '../components/screen-container';
 
+import { DtcTestSuiteModal } from '../components/DtcTestSuiteModal';
+import { ScreenContainer } from '../components/screen-container';
 import { useApp } from '../contexts/AppContext';
 import { useAuth } from '../contexts/AuthContext';
 import { getAuthErrorMessage, signOutCurrentUser } from '../services/firebase';
+import { DEV_MODE_STORAGE_KEY } from '../utils/dtcParser';
 
 export default function ConfiguracoesScreen() {
   const { theme, language, toggleTheme, toggleLanguage, t } = useApp();
@@ -14,6 +17,16 @@ export default function ConfiguracoesScreen() {
 
   const [showLangModal, setShowLangModal] = useState(false);
   const [showThemeModal, setShowThemeModal] = useState(false);
+  const [isDevMode, setIsDevMode] = useState(false);
+  const [showDtcSuite, setShowDtcSuite] = useState(false);
+
+  useFocusEffect(
+    useCallback(() => {
+      AsyncStorage.getItem(DEV_MODE_STORAGE_KEY)
+        .then((value) => setIsDevMode(value === '1'))
+        .catch(() => setIsDevMode(false));
+    }, []),
+  );
 
   const isDark = theme === 'dark';
   const bgColor = isDark ? '#0A0A0F' : '#F1F5F9';
@@ -142,7 +155,11 @@ export default function ConfiguracoesScreen() {
         </Pressable>
 
         <Pressable
-          style={({ pressed }) => [styles.menuItem, { borderBottomWidth: 0 }, pressed && styles.menuItemPressed]}
+          style={({ pressed }) => [
+            styles.menuItem,
+            isDevMode ? { borderBottomColor: borderColor } : { borderBottomWidth: 0 },
+            pressed && styles.menuItemPressed,
+          ]}
           onPress={() => setShowThemeModal(true)}
         >
           <MaterialIcons name="brightness-6" size={28} color={subTextColor} />
@@ -154,7 +171,26 @@ export default function ConfiguracoesScreen() {
           </View>
           <MaterialIcons name="chevron-right" size={24} color={subTextColor} />
         </Pressable>
+
+        {/* Opção discreta liberada apenas no Modo Administrador (7 toques na logo) */}
+        {isDevMode && (
+          <Pressable
+            style={({ pressed }) => [styles.menuItem, { borderBottomWidth: 0 }, pressed && styles.menuItemPressed]}
+            onPress={() => setShowDtcSuite(true)}
+          >
+            <MaterialCommunityIcons name="flask-outline" size={26} color="#00B4FF" />
+            <View style={styles.menuTextContainer}>
+              <Text style={[styles.menuTitle, { color: textColor }]}>Bateria de Testes DTC (Simulador)</Text>
+              <Text style={[styles.menuSub, { color: subTextColor }]}>
+                Validação Modo 03 (H01) · Relatório TXT/CSV
+              </Text>
+            </View>
+            <MaterialIcons name="chevron-right" size={24} color={subTextColor} />
+          </Pressable>
+        )}
       </ScrollView>
+
+      <DtcTestSuiteModal visible={showDtcSuite} onClose={() => setShowDtcSuite(false)} />
 
       <Modal visible={showLangModal} transparent animationType="fade">
         <Pressable style={styles.modalOverlay} onPress={() => setShowLangModal(false)}>

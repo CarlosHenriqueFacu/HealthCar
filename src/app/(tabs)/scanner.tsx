@@ -22,6 +22,7 @@ import { useApp } from '@/contexts/AppContext';
 import { useAuth } from '@/contexts/AuthContext';
 
 import { iniciarSessaoLocal, obterResumoSessoes, obterVeiculoLocal, salvarFalhaDTCLocal } from '@/database/database';
+import { parseDtcResponse, resolveDtcMetadata } from '@/utils/dtcParser';
 
 const { OBDBluetooth } = NativeModules;
 
@@ -29,51 +30,6 @@ const SEVERITY_CONFIG = {
   critical: { color: "#FF3D57", bg: "#FF3D5722", labelKey: "critico", icon: "error" as const },
   warning: { color: "#FFB300", bg: "#FFB30022", labelKey: "aviso", icon: "warning" as const },
   resolved: { color: "#00E676", bg: "#00E67622", labelKey: "resolvido", icon: "check-circle" as const },
-};
-
-const DTC_DICTIONARY: Record<
-  string,
-  {
-    pt: { desc: string; system: string };
-    en: { desc: string; system: string };
-    severity: "critical" | "warning";
-  }
-> = {
-  "P0300": {
-    pt: { desc: "Falha de ignição aleatória detectada", system: "Motor" },
-    en: { desc: "Random/multiple cylinder misfire detected", system: "Engine" },
-    severity: "critical",
-  },
-  "P0420": {
-    pt: { desc: "Eficiência do catalisador abaixo do limiar", system: "Emissões" },
-    en: { desc: "Catalyst system efficiency below threshold", system: "Emissions" },
-    severity: "warning",
-  },
-  "P0171": {
-    pt: { desc: "Mistura ar/combustível pobre (Banco 1)", system: "Combustível" },
-    en: { desc: "System too lean (Bank 1)", system: "Fuel" },
-    severity: "warning",
-  },
-  "P0113": {
-    pt: { desc: "Entrada alta no circuito de temperatura do ar", system: "Admissão" },
-    en: { desc: "Intake air temperature circuit high input", system: "Intake" },
-    severity: "warning",
-  },
-  "P0500": {
-    pt: { desc: "Mau funcionamento do sensor de velocidade", system: "Transmissão" },
-    en: { desc: "Vehicle speed sensor malfunction", system: "Transmission" },
-    severity: "critical",
-  },
-  "P0100": {
-    pt: { desc: "Mau funcionamento do circuito de fluxo de ar (MAF)", system: "Admissão" },
-    en: { desc: "Mass air flow (MAF) circuit malfunction", system: "Intake" },
-    severity: "critical",
-  },
-  "P0133": {
-    pt: { desc: "Resposta lenta do sensor de oxigênio (O2)", system: "Emissões" },
-    en: { desc: "O2 sensor circuit slow response", system: "Emissions" },
-    severity: "warning",
-  },
 };
 
 const comTimeout = (promessa: Promise<any>, tempoMs: number, mensagemErro: string) => {
@@ -180,15 +136,18 @@ export default function ScannerScreen() {
 
       await new Promise(resolve => setTimeout(resolve, 800));
 
-      const codes = parseDTC(String(resp));
+      const parsed = parseDtcResponse(String(resp));
+      if (parsed.status === "TIMEOUT") {
+        throw new Error("TIMEOUT_ECU");
+      }
 
-      const newFaults = codes.map((code) => {
-        const entry = DTC_DICTIONARY[code];
+      const newFaults = parsed.codes.map((code) => {
+        const meta = resolveDtcMetadata(code, language);
         return {
-          code,
-          desc: entry ? entry[language].desc : t('falhaGenericaDtc'),
-          system: entry ? entry[language].system : t('sistemaInjecaoEcu'),
-          severity: entry?.severity || "warning",
+          code: meta.code,
+          desc: meta.desc,
+          system: meta.system,
+          severity: meta.severity,
         };
       });
 
@@ -240,44 +199,6 @@ export default function ScannerScreen() {
 
   async function handleClearErrors() {
     Alert.alert(t('acessoRestrito'), t('limparFalhasRestrito'));
-  }
-
-  function parseDTC(response: string): string[] {
-    if (!response || response.includes("NO DATA") || response.includes("OK") || response.includes("SEARCHING") || response.includes("ERROR")) {
-      return [];
-    }
-
-    const cleanResp = response.replace(/[\s\r\n>]/g, "").toUpperCase();
-
-    const index = cleanResp.indexOf("43");
-    if (index === -1) return [];
-
-    const hexData = cleanResp.substring(index + 2);
-    const codes: string[] = [];
-
-    for (let i = 0; i < hexData.length; i += 4) {
-      const dtcHex = hexData.substring(i, i + 4);
-
-      if (
-        dtcHex.length === 4 &&
-        dtcHex !== "0000" &&
-        !dtcHex.includes("55") &&
-        dtcHex !== "AAAA"
-      ) {
-        const firstChar = dtcHex[0];
-        let letter = "P";
-        let secondDigit = "0";
-
-        if (["0", "1", "2", "3"].includes(firstChar)) { letter = "P"; secondDigit = firstChar; }
-        else if (["4", "5", "6", "7"].includes(firstChar)) { letter = "C"; secondDigit = (parseInt(firstChar, 16) - 4).toString(); }
-        else if (["8", "9", "A", "B"].includes(firstChar)) { letter = "B"; secondDigit = (parseInt(firstChar, 16) - 8).toString(); }
-        else if (["C", "D", "E", "F"].includes(firstChar)) { letter = "U"; secondDigit = (parseInt(firstChar, 16) - 12).toString(); }
-
-        codes.push(`${letter}${secondDigit}${dtcHex.substring(1)}`);
-      }
-    }
-
-    return Array.from(new Set(codes)).filter(c => c.length === 5);
   }
 
   function handleSchedule() {
@@ -381,9 +302,7 @@ export default function ScannerScreen() {
 
         {faults.map((fault, index) => {
           const cfg = SEVERITY_CONFIG[fault.severity as keyof typeof SEVERITY_CONFIG] || SEVERITY_CONFIG.warning;
-          const dictEntry = DTC_DICTIONARY[fault.code];
-          const displayDesc = dictEntry ? dictEntry[language].desc : fault.desc;
-          const displaySystem = dictEntry ? dictEntry[language].system : fault.system;
+          const meta = resolveDtcMetadata(fault.code, language);
           return (
             <View key={`${fault.code}-${index}`} style={[styles.faultCard, { backgroundColor: cardColor, borderColor }, { marginHorizontal: 20, marginBottom: 9 }]}>
               <View style={[styles.faultIconWrap, { backgroundColor: cfg.bg }]}><MaterialIcons name={cfg.icon} size={21} color={cfg.color} /></View>
@@ -392,8 +311,8 @@ export default function ScannerScreen() {
                   <Text style={[styles.faultCode, { color: textColor }]}>{fault.code}</Text>
                   <View style={[styles.faultBadge, { backgroundColor: cfg.bg }]}><Text style={[styles.faultBadgeText, { color: cfg.color }]}>{t(cfg.labelKey)}</Text></View>
                 </View>
-                <Text style={[styles.faultDesc, { color: subTextColor }]}>{displayDesc}</Text>
-                <Text style={[styles.faultSystem, { color: subTextColor }]}>{displaySystem}</Text>
+                <Text style={[styles.faultDesc, { color: subTextColor }]}>{meta.desc}</Text>
+                <Text style={[styles.faultSystem, { color: subTextColor }]}>{meta.system}</Text>
               </View>
             </View>
           );
