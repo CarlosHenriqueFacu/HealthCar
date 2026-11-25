@@ -31,6 +31,7 @@ import { HealthCarHeader } from "@/components/HealthCarHeader";
 import { DtcTestSuiteModal } from "../../components/DtcTestSuiteModal";
 import { FuelChart } from "../../components/FuelChart";
 import { LatencyReportModal } from "../../components/LatencyReportModal";
+import { SecuritySyncTestModal } from "../../components/SecuritySyncTestModal";
 import { ScreenContainer } from "../../components/screen-container";
 
 import * as Notifications from 'expo-notifications';
@@ -89,6 +90,7 @@ export default function HomeScreen() {
   const [devMode, setDevMode] = useState(false);
   const [showDtcSuite, setShowDtcSuite] = useState(false);
   const [showLatencyReport, setShowLatencyReport] = useState(false);
+  const [showSecuritySyncSuite, setShowSecuritySyncSuite] = useState(false);
   const [dbStatus, setDbStatus] = useState<'ok' | 'error'>('ok');
   const [xrayLogs, setXrayLogs] = useState<{time: string, msg: string, type: 'info'|'success'|'error'|'warn'}[]>([]);
 
@@ -159,7 +161,7 @@ export default function HomeScreen() {
         const nextState = !prev;
         AsyncStorage.setItem(DEV_MODE_STORAGE_KEY, nextState ? '1' : '0').catch(() => {});
         showPill(nextState ? t('modoDevAtivado') : t('modoDevDesativado'), "info");
-        if (nextState) logXRay("Debug Session Started (Admin / H01 & H03 Unlocked).", "warn");
+        if (nextState) logXRay("Debug Session Started (Admin / H01, H03 & H04 Unlocked).", "warn");
         return nextState;
       });
       tapCount.current = 0;
@@ -222,7 +224,6 @@ export default function HomeScreen() {
         setTelemetry(prev => ({ ...prev, kmTotal: kmInicialOffline }));
         headerGlow.value = withTiming(1, { duration: 800 });
 
-        // Solicita Notificação + Bluetooth imediatamente após entrar no app
         await Notifications.requestPermissionsAsync();
         if (Platform.OS === 'android' && Platform.Version >= 31) {
           await PermissionsAndroid.requestMultiple([
@@ -919,7 +920,7 @@ export default function HomeScreen() {
               ))}
             </ScrollView>
 
-            {/* Ferramentas Administrativas liberadas junto ao Raio-X (H01 e H03) */}
+            {/* Ferramentas Administrativas liberadas junto ao Raio-X (H01, H03 e H04) */}
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
               <Pressable
                 onPress={() => {
@@ -999,6 +1000,34 @@ export default function HomeScreen() {
                 Relatório de Latência e PIDs (H03)
               </Text>
             </Pressable>
+
+            <Pressable
+              onPress={() => {
+                logXRay('Abrindo Bateria de Testes Segurança e Sync (H04)...', 'info');
+                setShowSecuritySyncSuite(true);
+              }}
+              style={({ pressed }) => [
+                {
+                  marginTop: 10,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 8,
+                  backgroundColor: cardColor,
+                  borderWidth: 1,
+                  borderColor: '#00E676',
+                  paddingVertical: 11,
+                  paddingHorizontal: 12,
+                  borderRadius: 12,
+                },
+                pressed && { opacity: 0.8 },
+              ]}
+            >
+              <MaterialCommunityIcons name="shield-check-outline" size={17} color="#00E676" />
+              <Text style={{ color: '#00E676', fontSize: 11, fontWeight: '800' }}>
+                Segurança e Sync (H04)
+              </Text>
+            </Pressable>
           </View>
         )}
       </ScrollView>
@@ -1063,6 +1092,7 @@ export default function HomeScreen() {
 
       <DtcTestSuiteModal visible={showDtcSuite} onClose={() => setShowDtcSuite(false)} />
       <LatencyReportModal visible={showLatencyReport} onClose={() => setShowLatencyReport(false)} />
+      <SecuritySyncTestModal visible={showSecuritySyncSuite} onClose={() => setShowSecuritySyncSuite(false)} />
     </ScreenContainer>
   );
 }
