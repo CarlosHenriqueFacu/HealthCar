@@ -5,6 +5,7 @@ import { useCallback, useState } from 'react';
 import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { DtcTestSuiteModal } from '../components/DtcTestSuiteModal';
+import { LatencyReportModal } from '../components/LatencyReportModal';
 import { ScreenContainer } from '../components/screen-container';
 import { useApp } from '../contexts/AppContext';
 import { useAuth } from '../contexts/AuthContext';
@@ -19,6 +20,7 @@ export default function ConfiguracoesScreen() {
   const [showThemeModal, setShowThemeModal] = useState(false);
   const [isDevMode, setIsDevMode] = useState(false);
   const [showDtcSuite, setShowDtcSuite] = useState(false);
+  const [showLatencyReport, setShowLatencyReport] = useState(false);
 
   useFocusEffect(
     useCallback(() => {
@@ -172,25 +174,42 @@ export default function ConfiguracoesScreen() {
           <MaterialIcons name="chevron-right" size={24} color={subTextColor} />
         </Pressable>
 
-        {/* Opção discreta liberada apenas no Modo Administrador (7 toques na logo) */}
+        {/* Opções discretas liberadas apenas no Modo Administrador (7 toques na logo) */}
         {isDevMode && (
-          <Pressable
-            style={({ pressed }) => [styles.menuItem, { borderBottomWidth: 0 }, pressed && styles.menuItemPressed]}
-            onPress={() => setShowDtcSuite(true)}
-          >
-            <MaterialCommunityIcons name="flask-outline" size={26} color="#00B4FF" />
-            <View style={styles.menuTextContainer}>
-              <Text style={[styles.menuTitle, { color: textColor }]}>Bateria de Testes DTC (Simulador)</Text>
-              <Text style={[styles.menuSub, { color: subTextColor }]}>
-                Validação Modo 03 (H01) · Relatório TXT/CSV
-              </Text>
-            </View>
-            <MaterialIcons name="chevron-right" size={24} color={subTextColor} />
-          </Pressable>
+          <>
+            <Pressable
+              style={({ pressed }) => [styles.menuItem, { borderBottomColor: borderColor }, pressed && styles.menuItemPressed]}
+              onPress={() => setShowDtcSuite(true)}
+            >
+              <MaterialCommunityIcons name="flask-outline" size={26} color="#00B4FF" />
+              <View style={styles.menuTextContainer}>
+                <Text style={[styles.menuTitle, { color: textColor }]}>Bateria de Testes DTC (Simulador)</Text>
+                <Text style={[styles.menuSub, { color: subTextColor }]}>
+                  Validação Modo 03 (H01) · Relatório TXT/CSV
+                </Text>
+              </View>
+              <MaterialIcons name="chevron-right" size={24} color={subTextColor} />
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [styles.menuItem, { borderBottomWidth: 0 }, pressed && styles.menuItemPressed]}
+              onPress={() => setShowLatencyReport(true)}
+            >
+              <MaterialCommunityIcons name="timer-outline" size={26} color="#00B4FF" />
+              <View style={styles.menuTextContainer}>
+                <Text style={[styles.menuTitle, { color: textColor }]}>Relatório de Latência e PIDs (H03)</Text>
+                <Text style={[styles.menuSub, { color: subTextColor }]}>
+                  N, Mín, Mediana, p95, Máx e Falha % · CSV/TXT
+                </Text>
+              </View>
+              <MaterialIcons name="chevron-right" size={24} color={subTextColor} />
+            </Pressable>
+          </>
         )}
       </ScrollView>
 
       <DtcTestSuiteModal visible={showDtcSuite} onClose={() => setShowDtcSuite(false)} />
+      <LatencyReportModal visible={showLatencyReport} onClose={() => setShowLatencyReport(false)} />
 
       <Modal visible={showLangModal} transparent animationType="fade">
         <Pressable style={styles.modalOverlay} onPress={() => setShowLangModal(false)}>

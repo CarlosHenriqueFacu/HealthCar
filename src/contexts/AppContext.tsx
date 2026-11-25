@@ -291,6 +291,11 @@ const dicionario = {
     critico: 'Crítico',
     aviso: 'Aviso',
     resolvido: 'Resolvido',
+    escoreAvisoInformativo: 'Leitura informativa restrita aos códigos armazenados no Modo 03 (OBD-II). Não avalia o estado mecânico geral do veículo.',
+    badgeFabricante: 'Fabricante',
+    avisoFaixaFabricante: 'Código de faixa específica do fabricante (SAE J2012): descrição exibida apenas como referência informativa.',
+    leituraSemDadosTitulo: 'Sem dados da ECU (NO DATA)',
+    leituraSemDadosDesc: 'A central não retornou resposta válida para o Modo 03. Nenhum escore foi calculado.',
 
     // --- Manutenção ---
     manutencaoSubtitulo: 'Histórico e cuidados do seu veículo.',
@@ -736,6 +741,11 @@ const dicionario = {
     critico: 'Critical',
     aviso: 'Warning',
     resolvido: 'Resolved',
+    escoreAvisoInformativo: 'Informational reading restricted to Mode 03 (OBD-II) stored codes. Does not assess overall mechanical condition.',
+    badgeFabricante: 'Manufacturer',
+    avisoFaixaFabricante: 'Manufacturer-specific range code (SAE J2012): description shown for informational reference only.',
+    leituraSemDadosTitulo: 'No ECU data (NO DATA)',
+    leituraSemDadosDesc: 'The ECU did not return a valid Mode 03 response. No score was calculated.',
 
     // --- Maintenance ---
     manutencaoSubtitulo: 'Service history and care for your vehicle.',

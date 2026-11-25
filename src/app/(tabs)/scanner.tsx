@@ -1,6 +1,6 @@
 import { ScreenContainer } from "@/components/screen-container";
 import { MaterialIcons } from "@expo/vector-icons";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -23,6 +23,7 @@ import { useAuth } from '@/contexts/AuthContext';
 
 import { iniciarSessaoLocal, obterResumoSessoes, obterVeiculoLocal, salvarFalhaDTCLocal } from '@/database/database';
 import { parseDtcResponse, resolveDtcMetadata } from '@/utils/dtcParser';
+import { sendObdCommand } from '@/utils/obdTelemetryMetrics';
 
 const { OBDBluetooth } = NativeModules;
 
@@ -39,6 +40,8 @@ const comTimeout = (promessa: Promise<any>, tempoMs: number, mensagemErro: strin
   ]);
 };
 
+type ScannerReadStatus = 'idle' | 'ok' | 'no_data' | 'timeout' | 'error';
+
 export default function ScannerScreen() {
   const { theme, language, t } = useApp();
   const { user } = useAuth();
@@ -53,12 +56,15 @@ export default function ScannerScreen() {
   const [scanning, setScanning] = useState(false);
   const [isConnected, setIsConnected] = useState(false);
   const [scanStage, setScanStage] = useState("");
-  const [clearing, setClearing] = useState(false);
+  const [scanStatus, setScanStatus] = useState<ScannerReadStatus>('idle');
   const [faults, setFaults] = useState<any[]>([]);
   const [showDbAlert, setShowDbAlert] = useState(false);
+  const activeSessionRef = useRef<string>('sem_sessao');
 
+  // Fórmula com piso garantido em 0 (para 8+ falhas) e exibida apenas quando scanStatus === 'ok'
   const healthScore = Math.max(0, 100 - (faults.length * 13));
-  const isHealthy = faults.length === 0 && !scanning;
+  const isHealthy = scanStatus === 'ok' && faults.length === 0 && !scanning;
+  const showScoreCard = scanStatus === 'ok' && !scanning;
 
   async function garantirPermissoesBluetooth() {
     if (Platform.OS !== "android" || Platform.Version < 31) return;
@@ -78,7 +84,21 @@ export default function ScannerScreen() {
     handleScan();
   }, []);
 
-  async function connectToScanner() {
+  async function resolveCurrentSessionId(): Promise<string> {
+    try {
+      if (!user?.uid) return 'sem_sessao';
+      const vehicle = await obterVeiculoLocal(user.uid);
+      if (!vehicle) return 'sem_sessao';
+      const sessions = await obterResumoSessoes(user.uid, vehicle.id);
+      const sid = sessions[0]?.id ?? await iniciarSessaoLocal(user.uid, vehicle.id, 'ISO_15765-4');
+      activeSessionRef.current = sid;
+      return sid;
+    } catch {
+      return activeSessionRef.current || 'sem_sessao';
+    }
+  }
+
+  async function connectToScanner(sessionId: string) {
     await garantirPermissoesBluetooth();
     const devices = await RNBluetoothClassic.getBondedDevices();
     const obdDevice = devices.find((d: any) =>
@@ -95,11 +115,11 @@ export default function ScannerScreen() {
     await comTimeout(OBDBluetooth.connect(obdDevice.address), 12000, "TIMEOUT_CONEXAO");
 
     setScanStage(t('stageConfigurandoProto'));
-    await OBDBluetooth.sendCommand("ATZ");
+    await sendObdCommand({ command: "ATZ", sessionId, isReconnect: true, source: "scanner_init", timeoutMs: 3000 });
     await new Promise(resolve => setTimeout(resolve, 1000));
-    await OBDBluetooth.sendCommand("ATE0");
-    await OBDBluetooth.sendCommand("ATSP0");
-    await OBDBluetooth.sendCommand("0100");
+    await sendObdCommand({ command: "ATE0", sessionId, isReconnect: true, source: "scanner_init", timeoutMs: 2500 });
+    await sendObdCommand({ command: "ATSP0", sessionId, isReconnect: true, source: "scanner_init", timeoutMs: 2500 });
+    await sendObdCommand({ command: "0100", sessionId, isReconnect: true, source: "scanner_init", timeoutMs: 3000 });
     await new Promise(resolve => setTimeout(resolve, 1000));
     setIsConnected(true);
   }
@@ -107,26 +127,46 @@ export default function ScannerScreen() {
   async function handleScan() {
     setScanning(true);
     setScanStage(t('stageNegociandoObd'));
+    setScanStatus('idle');
     setFaults([]);
     setShowDbAlert(false);
     let backgroundPollingPaused = false;
 
     try {
       await garantirPermissoesBluetooth();
+      const sessionId = await resolveCurrentSessionId();
+
       await OBDBluetooth.pauseBackgroundPolling(true);
       backgroundPollingPaused = true;
       await new Promise(resolve => setTimeout(resolve, 800));
       setScanStage(t('stageConsultandoEcu'));
 
-      let resp;
+      let respRaw: string;
       try {
-        resp = await comTimeout(OBDBluetooth.sendCommand("03"), 6000, "TIMEOUT_SCAN");
-      } catch (err) {
-        await connectToScanner();
-        resp = await comTimeout(OBDBluetooth.sendCommand("03"), 8000, "TIMEOUT_SCAN");
+        const res = await sendObdCommand({
+          command: "03",
+          sessionId,
+          isReconnect: false,
+          source: "scanner",
+          timeoutMs: 6000,
+        });
+        if (res.status === 'timeout') throw new Error("TIMEOUT_SCAN");
+        respRaw = res.raw;
+      } catch {
+        await connectToScanner(sessionId);
+        const res = await sendObdCommand({
+          command: "03",
+          sessionId,
+          isReconnect: true,
+          source: "scanner",
+          timeoutMs: 8000,
+        });
+        if (res.status === 'timeout') throw new Error("TIMEOUT_SCAN");
+        respRaw = res.raw;
       }
 
-      if (!resp || String(resp).includes("TIMEOUT") || String(resp).includes("INCOMPLETO")) {
+      if (!respRaw || respRaw.includes("TIMEOUT") || respRaw.includes("INCOMPLETO")) {
+        setScanStatus('timeout');
         throw new Error("TIMEOUT_ECU");
       }
       setIsConnected(true);
@@ -136,9 +176,19 @@ export default function ScannerScreen() {
 
       await new Promise(resolve => setTimeout(resolve, 800));
 
-      const parsed = parseDtcResponse(String(resp));
+      const parsed = parseDtcResponse(respRaw);
       if (parsed.status === "TIMEOUT") {
+        setScanStatus('timeout');
         throw new Error("TIMEOUT_ECU");
+      }
+      if (parsed.status === "NO_DATA") {
+        setScanStatus('no_data');
+        setFaults([]);
+        return;
+      }
+      if (parsed.status === "ERROR") {
+        setScanStatus('error');
+        throw new Error("ERR_ECU_PARSE");
       }
 
       const newFaults = parsed.codes.map((code) => {
@@ -148,9 +198,11 @@ export default function ScannerScreen() {
           desc: meta.desc,
           system: meta.system,
           severity: meta.severity,
+          scope: meta.scope,
         };
       });
 
+      setScanStatus('ok');
       setFaults(newFaults);
 
       if (newFaults.length > 0) {
@@ -158,11 +210,11 @@ export default function ScannerScreen() {
         const vehicle = await obterVeiculoLocal(user.uid);
         if (!vehicle) throw new Error('ERR_NO_VEHICLE');
         const sessions = await obterResumoSessoes(user.uid, vehicle.id);
-        const sessionId = sessions[0]?.id ?? await iniciarSessaoLocal(user.uid, vehicle.id, 'ISO_15765-4');
+        const dbSessionId = sessions[0]?.id ?? await iniciarSessaoLocal(user.uid, vehicle.id, 'ISO_15765-4');
         for (const fault of newFaults) {
           await salvarFalhaDTCLocal(
             user.uid,
-            sessionId,
+            dbSessionId,
             fault.code,
             fault.desc,
             fault.system,
@@ -179,11 +231,26 @@ export default function ScannerScreen() {
       let mensagem = t('erroMatrizEcu');
 
       if (error instanceof Error) {
-        if (error.message === "ERR_BT_PERMISSION") mensagem = t('erroPermissaoBtScanner');
-        else if (error.message === "ERR_NO_PAIRED_SCANNER") mensagem = t('nenhumScannerPareado');
-        else if (error.message === "ERR_NOT_AUTHENTICATED") mensagem = t('erroContaDiagnostico');
-        else if (error.message === "ERR_NO_VEHICLE") mensagem = t('erroVeiculoDiagnostico');
-        else if (error.message.includes("TIMEOUT")) mensagem = t('erroTimeoutScanner');
+        if (error.message === "ERR_BT_PERMISSION") {
+          setScanStatus('error');
+          mensagem = t('erroPermissaoBtScanner');
+        } else if (error.message === "ERR_NO_PAIRED_SCANNER") {
+          setScanStatus('error');
+          mensagem = t('nenhumScannerPareado');
+        } else if (error.message === "ERR_NOT_AUTHENTICATED") {
+          setScanStatus('error');
+          mensagem = t('erroContaDiagnostico');
+        } else if (error.message === "ERR_NO_VEHICLE") {
+          setScanStatus('error');
+          mensagem = t('erroVeiculoDiagnostico');
+        } else if (error.message.includes("TIMEOUT")) {
+          setScanStatus('timeout');
+          mensagem = t('erroTimeoutScanner');
+        } else {
+          setScanStatus('error');
+        }
+      } else {
+        setScanStatus('error');
       }
 
       Alert.alert(t('avisoConexao'), mensagem);
@@ -195,10 +262,6 @@ export default function ScannerScreen() {
       setScanning(false);
       setScanStage("");
     }
-  }
-
-  async function handleClearErrors() {
-    Alert.alert(t('acessoRestrito'), t('limparFalhasRestrito'));
   }
 
   function handleSchedule() {
@@ -245,7 +308,7 @@ export default function ScannerScreen() {
         <View style={[styles.diagnosticCard, { backgroundColor: cardColor, borderColor }]}>
           <View style={styles.diagnosticIcon}><MaterialIcons name="center-focus-weak" size={24} color="#00B4FF" /></View>
           <Text style={[styles.diagnosticTitle, { color: textColor }]}>
-            {scanning ? t('analisandoEcu') : faults.length > 0 ? t('diagnosticoConcluido') : t('prontoParaVerificar')}
+            {scanning ? t('analisandoEcu') : scanStatus === 'ok' ? t('diagnosticoConcluido') : t('prontoParaVerificar')}
           </Text>
           <Text style={[styles.diagnosticDescription, { color: subTextColor }]}>
             {scanning ? scanStage : t('scannerInstrucao')}
@@ -266,17 +329,29 @@ export default function ScannerScreen() {
           </View>
         </View>
 
-        {(isConnected || faults.length > 0) && (
-          <View style={[styles.scoreCard, { backgroundColor: cardColor, borderColor }]}>
-            <View style={styles.scoreCopy}>
-              <Text style={[styles.scoreLabel, { color: subTextColor }]}>{t('saudeVeiculo')}</Text>
-              <Text style={[styles.scoreValue, { color: isHealthy ? '#20D9A0' : '#FFB547' }]}>{healthScore}<Text style={[styles.scoreTotal, { color: subTextColor }]}> / 100</Text></Text>
-              <Text style={[styles.scoreCaption, { color: subTextColor }]}>
-                {isHealthy ? t('emPerfeitoEstado') : `${faults.length} ${t('errosEncontrados')}`}
-              </Text>
+        {/* Escore (H06): exibido apenas em leitura válida (OK), nunca em erro, timeout ou NO DATA */}
+        {showScoreCard && (
+          <View style={[styles.scoreWrapper, { backgroundColor: cardColor, borderColor }]}>
+            <View style={styles.scoreRow}>
+              <View style={styles.scoreCopy}>
+                <Text style={[styles.scoreLabel, { color: subTextColor }]}>{t('saudeVeiculo')}</Text>
+                <Text style={[styles.scoreValue, { color: isHealthy ? '#20D9A0' : '#FFB547' }]}>
+                  {healthScore}
+                  <Text style={[styles.scoreTotal, { color: subTextColor }]}> / 100</Text>
+                </Text>
+                <Text style={[styles.scoreCaption, { color: subTextColor }]}>
+                  {isHealthy ? t('emPerfeitoEstado') : `${faults.length} ${t('errosEncontrados')}`}
+                </Text>
+              </View>
+              <View style={[styles.scoreTrack, { backgroundColor: borderColor }]}>
+                <View style={[styles.scoreFill, { width: `${healthScore}%` as any, backgroundColor: isHealthy ? '#20D9A0' : '#FFB547' }]} />
+              </View>
             </View>
-            <View style={[styles.scoreTrack, { backgroundColor: borderColor }]}>
-              <View style={[styles.scoreFill, { width: `${healthScore}%` as any, backgroundColor: isHealthy ? '#20D9A0' : '#FFB547' }]} />
+            <View style={[styles.disclaimerBox, { backgroundColor: isDark ? '#191D26' : '#F1F5F9' }]}>
+              <MaterialIcons name="info-outline" size={15} color={subTextColor} />
+              <Text style={[styles.disclaimerText, { color: subTextColor }]}>
+                {t('escoreAvisoInformativo')}
+              </Text>
             </View>
           </View>
         )}
@@ -284,17 +359,39 @@ export default function ScannerScreen() {
         <View style={styles.resultHeading}>
           <Text style={[styles.resultSectionTitle, { color: textColor }]}>{t('resultadoDiagnostico')}</Text>
           <Text style={[styles.resultCaption, { color: subTextColor }]}>
-            {faults.length > 0 ? `${faults.length} ${t('errosEncontrados')}` : isConnected ? t('leituraConcluida') : t('nenhumaLeituraRealizada')}
+            {faults.length > 0
+              ? `${faults.length} ${t('errosEncontrados')}`
+              : scanStatus === 'ok'
+                ? t('leituraConcluida')
+                : scanStatus === 'no_data'
+                  ? 'NO DATA'
+                  : t('nenhumaLeituraRealizada')}
           </Text>
         </View>
 
         {!scanning && faults.length === 0 && (
           <View style={[styles.emptyResult, { backgroundColor: cardColor, borderColor }]}>
-            <View style={styles.resultIcon}><MaterialIcons name="assignment" size={20} color="#00B4FF" /></View>
+            <View style={styles.resultIcon}>
+              <MaterialIcons
+                name={scanStatus === 'no_data' ? 'warning-amber' : 'assignment'}
+                size={20}
+                color={scanStatus === 'no_data' ? '#FFB300' : '#00B4FF'}
+              />
+            </View>
             <View style={styles.emptyCopy}>
-              <Text style={[styles.emptyTitle, { color: textColor }]}>{isConnected ? t('nenhumaFalha') : t('codigosApareceraoAqui')}</Text>
+              <Text style={[styles.emptyTitle, { color: textColor }]}>
+                {scanStatus === 'no_data'
+                  ? t('leituraSemDadosTitulo')
+                  : scanStatus === 'ok'
+                    ? t('emPerfeitoEstado')
+                    : t('codigosApareceraoAqui')}
+              </Text>
               <Text style={[styles.emptyDesc, { color: subTextColor }]}>
-                {isConnected ? t('nenhumaFalhaDesc') : t('codigosApareceraoDesc')}
+                {scanStatus === 'no_data'
+                  ? t('leituraSemDadosDesc')
+                  : scanStatus === 'ok'
+                    ? t('escoreAvisoInformativo')
+                    : t('codigosApareceraoDesc')}
               </Text>
             </View>
           </View>
@@ -303,16 +400,34 @@ export default function ScannerScreen() {
         {faults.map((fault, index) => {
           const cfg = SEVERITY_CONFIG[fault.severity as keyof typeof SEVERITY_CONFIG] || SEVERITY_CONFIG.warning;
           const meta = resolveDtcMetadata(fault.code, language);
+          const isManufacturer = meta.scope === 'manufacturer';
+
           return (
             <View key={`${fault.code}-${index}`} style={[styles.faultCard, { backgroundColor: cardColor, borderColor }, { marginHorizontal: 20, marginBottom: 9 }]}>
-              <View style={[styles.faultIconWrap, { backgroundColor: cfg.bg }]}><MaterialIcons name={cfg.icon} size={21} color={cfg.color} /></View>
+              <View style={[styles.faultIconWrap, { backgroundColor: cfg.bg }]}>
+                <MaterialIcons name={cfg.icon} size={21} color={cfg.color} />
+              </View>
               <View style={styles.faultInfo}>
                 <View style={styles.faultHeader}>
-                  <Text style={[styles.faultCode, { color: textColor }]}>{fault.code}</Text>
-                  <View style={[styles.faultBadge, { backgroundColor: cfg.bg }]}><Text style={[styles.faultBadgeText, { color: cfg.color }]}>{t(cfg.labelKey)}</Text></View>
+                  <Text style={[styles.faultCode, { color: textColor }]}>{meta.code}</Text>
+                  <View style={[styles.faultBadge, { backgroundColor: cfg.bg }]}>
+                    <Text style={[styles.faultBadgeText, { color: cfg.color }]}>{t(cfg.labelKey)}</Text>
+                  </View>
+                  {isManufacturer && (
+                    <View style={[styles.faultBadge, { backgroundColor: '#FFB30022' }]}>
+                      <Text style={[styles.faultBadgeText, { color: '#FFB300' }]}>{t('badgeFabricante')}</Text>
+                    </View>
+                  )}
                 </View>
                 <Text style={[styles.faultDesc, { color: subTextColor }]}>{meta.desc}</Text>
                 <Text style={[styles.faultSystem, { color: subTextColor }]}>{meta.system}</Text>
+
+                {isManufacturer && (
+                  <View style={styles.manufacturerNotice}>
+                    <MaterialIcons name="info-outline" size={14} color="#FFB300" />
+                    <Text style={styles.manufacturerNoticeText}>{t('avisoFaixaFabricante')}</Text>
+                  </View>
+                )}
               </View>
             </View>
           );
@@ -340,46 +455,27 @@ export default function ScannerScreen() {
 }
 
 const styles = StyleSheet.create({
-  header: { flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1 },
-  backBtn: { padding: 4, marginRight: 8 },
-  headerTitle: { flex: 1, fontSize: 17, fontWeight: "700" },
-  scanBtn: { padding: 6, backgroundColor: "#00B4FF22", borderRadius: 8 },
-  scroll: { flex: 1 },
-  scrollContent: { padding: 16, gap: 12, paddingBottom: 40 },
   toastContainer: { position: 'absolute', top: 70, left: 20, right: 20, backgroundColor: '#1E2235', flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14, borderRadius: 12, borderWidth: 1, borderColor: '#00E67644', zIndex: 100, shadowColor: "#00E676", shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.2, shadowRadius: 10, elevation: 6 },
   toastText: { color: '#00E676', fontSize: 12, fontWeight: '700' },
-  testBadge: { flexDirection: "row", alignItems: "center", gap: 12, padding: 14, borderRadius: 12, borderWidth: 1, marginBottom: 4 },
   modalOverlay: { flex: 1, backgroundColor: "rgba(10, 10, 15, 0.8)", justifyContent: "center", alignItems: "center", padding: 20 },
   loadingBox: { width: "85%", borderRadius: 24, padding: 30, borderWidth: 1, alignItems: "center", shadowColor: "#00B4FF", shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.2, shadowRadius: 30, elevation: 10 },
   loadingTitle: { fontSize: 18, fontWeight: "800", marginBottom: 8 },
   loadingStage: { fontSize: 13, textAlign: "center", fontStyle: "italic" },
-  healthCard: { borderRadius: 16, padding: 16, borderWidth: 1, flexDirection: "row", gap: 16, marginBottom: 4 },
-  healthLeft: { alignItems: "center", justifyContent: "center", minWidth: 70 },
-  healthLabel: { fontSize: 10, textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 },
-  healthScore: { fontSize: 42, fontWeight: "800", color: "#FFB300", fontVariant: ["tabular-nums"] },
-  healthUnit: { fontSize: 12 },
-  healthRight: { flex: 1, justifyContent: "center", gap: 8 },
-  healthBar: { height: 6, borderRadius: 3, overflow: "hidden" },
-  healthFill: { height: "100%", borderRadius: 3 },
-  healthStatus: { fontSize: 14, fontWeight: "600", color: "#FFB300" },
-  healthSub: { fontSize: 12 },
-  sectionTitle: { fontSize: 12, fontWeight: "600", textTransform: "uppercase", letterSpacing: 1, marginBottom: 4, marginTop: 4 },
-  emptyState: { alignItems: "center", paddingVertical: 30, borderRadius: 16, borderWidth: 1, borderStyle: "dashed", gap: 8 },
-  emptyTitle: { fontSize: 16, fontWeight: "700", marginTop: 8 },
-  emptyDesc: { fontSize: 12, textAlign: "center", paddingHorizontal: 20 },
+  emptyTitle: { fontSize: 14, fontWeight: "700" },
+  emptyDesc: { fontSize: 11, lineHeight: 16, marginTop: 3 },
   faultCard: { borderRadius: 14, padding: 14, borderWidth: 1, flexDirection: "row", gap: 12, alignItems: "flex-start" },
   faultIconWrap: { width: 44, height: 44, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   faultInfo: { flex: 1 },
-  faultHeader: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 4 },
-  faultCode: { fontSize: 15, fontWeight: "700", fontVariant: ["tabular-nums"] },
+  faultHeader: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 4 },
+  faultCode: { fontSize: 16, fontWeight: "800", fontVariant: ["tabular-nums"], fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' },
   faultBadge: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 10 },
-  faultBadgeText: { fontSize: 10, fontWeight: "600" },
+  faultBadgeText: { fontSize: 10, fontWeight: "700" },
   faultDesc: { fontSize: 12, lineHeight: 18, marginBottom: 2 },
   faultSystem: { fontSize: 10, textTransform: "uppercase", letterSpacing: 0.5 },
+  manufacturerNotice: { flexDirection: "row", alignItems: "flex-start", gap: 6, marginTop: 8, padding: 8, borderRadius: 8, backgroundColor: "#FFB30016", borderWidth: 1, borderColor: "#FFB30044" },
+  manufacturerNoticeText: { flex: 1, color: "#FFB300", fontSize: 10, lineHeight: 14, fontWeight: "600" },
   scheduleBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, backgroundColor: "#00B4FF", borderRadius: 14, paddingVertical: 14, marginTop: 8 },
-  scheduleBtnText: { fontSize: 15, fontWeight: "700" },
-  rescanBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, borderRadius: 14, paddingVertical: 12, borderWidth: 1, marginTop: 8 },
-  rescanBtnText: { fontSize: 14, fontWeight: "600", color: "#00B4FF" },
+  scheduleBtnText: { fontSize: 15, fontWeight: "700", color: "#04131A" },
   screenScroll: { flex: 1 },
   screenContent: { paddingBottom: 26 },
   pageHeading: { marginHorizontal: 20, marginTop: -5, marginBottom: 16 },
@@ -399,17 +495,20 @@ const styles = StyleSheet.create({
   diagnosticButtonText: { color: '#04131A', fontSize: 12, fontWeight: '800', textAlign: 'center' },
   infoBox: { width: '100%', minHeight: 43, marginTop: 12, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 12, flexDirection: 'row', alignItems: 'center', gap: 8 },
   infoText: { flex: 1, fontSize: 9, lineHeight: 14 },
-  scoreCard: { marginHorizontal: 20, marginBottom: 19, padding: 13, borderRadius: 15, borderWidth: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
+  scoreWrapper: { marginHorizontal: 20, marginBottom: 19, padding: 13, borderRadius: 15, borderWidth: 1, gap: 10 },
+  scoreRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
   scoreCopy: { flex: 1 },
   scoreLabel: { fontSize: 10, marginBottom: 3 },
   scoreValue: { fontSize: 20, fontWeight: '800', fontVariant: ['tabular-nums'] },
   scoreTotal: { fontSize: 11, fontWeight: '500' },
-  scoreCaption: { fontSize: 9, marginTop: 3 },
+  scoreCaption: { fontSize: 10, marginTop: 3 },
   scoreTrack: { width: 72, height: 5, borderRadius: 3, overflow: 'hidden' },
   scoreFill: { height: '100%', borderRadius: 3 },
+  disclaimerBox: { paddingHorizontal: 10, paddingVertical: 8, borderRadius: 10, flexDirection: 'row', alignItems: 'flex-start', gap: 7 },
+  disclaimerText: { flex: 1, fontSize: 9, lineHeight: 14 },
   resultHeading: { marginHorizontal: 20, marginBottom: 10, flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between' },
   resultCaption: { fontSize: 9 },
-  resultSectionTitle: { fontSize: 14, fontWeight: '700', marginBottom: 0, marginTop: 0, textTransform: 'none', letterSpacing: 0 },
+  resultSectionTitle: { fontSize: 14, fontWeight: '700' },
   emptyResult: { marginHorizontal: 20, marginBottom: 10, minHeight: 64, padding: 12, borderRadius: 15, borderWidth: 1, flexDirection: 'row', alignItems: 'center', gap: 10 },
   resultIcon: { width: 37, height: 37, borderRadius: 11, backgroundColor: '#082A3A', alignItems: 'center', justifyContent: 'center' },
   emptyCopy: { flex: 1 },

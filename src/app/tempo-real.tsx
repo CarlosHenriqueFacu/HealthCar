@@ -7,7 +7,6 @@ import { useKeepAwake } from "expo-keep-awake";
 import { router, useFocusEffect } from "expo-router";
 import { useCallback, useRef, useState } from "react";
 import {
-  Dimensions,
   NativeModules,
   Pressable,
   ScrollView,
@@ -26,6 +25,8 @@ import RNBluetoothClassic from "react-native-bluetooth-classic";
 import { useApp } from '@/contexts/AppContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { atualizarDistanciaSessaoLocal, iniciarSessaoLocal, obterResumoSessoes, obterVeiculoLocal, salvarLeituraTelemetria } from '@/database/database';
+import { parseDtcResponse } from '@/utils/dtcParser';
+import { sendObdCommand } from '@/utils/obdTelemetryMetrics';
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
@@ -38,7 +39,6 @@ Notifications.setNotificationHandler({
 });
 
 const { OBDBluetooth } = NativeModules;
-const { width: SCREEN_WIDTH } = Dimensions.get("window");
 
 export default function RealtimeScreen() {
   const { theme, t } = useApp();
@@ -91,17 +91,8 @@ export default function RealtimeScreen() {
 
   function contarErrosDTC(response: string): number {
     if (!response) return 0;
-    const clean = String(response).replace(/[\s\r\n>]/g, "").toUpperCase();
-    if (clean.includes("NODATA") || clean.includes("ERROR") || clean.includes("SEARCHING")) return 0;
-
-    const idx = clean.indexOf("43");
-    if (idx === -1) return 0;
-
-    const hexData = clean.substring(idx + 2);
-    if (hexData.length < 2) return 0;
-
-    const count = parseInt(hexData.substring(0, 2), 16);
-    return isNaN(count) ? 0 : count;
+    const parsed = parseDtcResponse(String(response));
+    return parsed.status === 'OK' ? parsed.codes.length : 0;
   }
 
   useFocusEffect(
@@ -127,18 +118,17 @@ export default function RealtimeScreen() {
       };
       syncViagemGlobal();
 
-      async function perguntarAoCarro(comando: string): Promise<string> {
+      async function perguntarAoCarro(comando: string, isReconnect = false): Promise<string> {
         try {
-          const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error("TIMEOUT_HW")), 2500)
-          );
-
-          const resposta = await Promise.race([
-            OBDBluetooth.sendCommand(comando),
-            timeoutPromise
-          ]);
-
-          return String(resposta);
+          const res = await sendObdCommand({
+            command: comando,
+            sessionId: currentSessionRef.current,
+            isReconnect,
+            source: isReconnect ? 'tempo_real_init' : 'tempo_real_1200ms',
+            timeoutMs: 2500,
+          });
+          if (res.status === 'timeout') return 'ERRO: TIMEOUT_HW';
+          return res.raw;
         } catch (err: any) {
           return `ERRO: ${err?.message}`;
         }
@@ -153,14 +143,14 @@ export default function RealtimeScreen() {
           let currentSpeed = 0;
           let realRpm = 0;
 
-          const rpmResp = await perguntarAoCarro("010C");
+          const rpmResp = await perguntarAoCarro("010C", false);
           realRpm = parseOBD(rpmResp, "0C");
           if (realRpm >= 0 && !rpmResp.includes("ERRO")) {
             setDisplayRpm(realRpm);
           }
 
           if (!rpmResp.includes("ERRO")) {
-            const speedResp = await perguntarAoCarro("010D");
+            const speedResp = await perguntarAoCarro("010D", false);
             const realSpeed = parseOBD(speedResp, "0D");
 
             if (realSpeed >= 0 && !speedResp.includes("ERRO")) {
@@ -183,7 +173,7 @@ export default function RealtimeScreen() {
             cicloLentoCounter = 0;
             const now = Date.now();
 
-            const tempResp = await perguntarAoCarro("0105");
+            const tempResp = await perguntarAoCarro("0105", false);
             const realTemp = parseOBD(tempResp, "05");
             if (realTemp > 0) {
               currentTempRef.current = realTemp;
@@ -196,7 +186,7 @@ export default function RealtimeScreen() {
             }
 
             if (currentSpeed < 10 || fuelHistoryRef.current.length === 0) {
-              const fuelResp = await perguntarAoCarro("012F");
+              const fuelResp = await perguntarAoCarro("012F", false);
               const rawFuel = parseOBD(fuelResp, "2F");
 
               if (rawFuel > 0) {
@@ -213,7 +203,7 @@ export default function RealtimeScreen() {
             }
 
             try {
-              const respVolt = await perguntarAoCarro("ATRV");
+              const respVolt = await perguntarAoCarro("ATRV", false);
               const match = String(respVolt).match(/[\d\.]+/);
               if (match) {
                 const volt = parseFloat(match[0]);
@@ -238,12 +228,10 @@ export default function RealtimeScreen() {
                 if (user?.uid && currentFuelRef.current > 0) await salvarLeituraTelemetria(user.uid, sID, "012F", currentFuelRef.current, "%");
                 if (user?.uid) await atualizarDistanciaSessaoLocal(user.uid, sID, Math.round(tripAccumulatorRef.current * 1000));
               }
-            } catch (e) {
-              // Falha silenciosa no banco
-            }
+            } catch (e) {}
 
             try {
-              const falhasResp = await perguntarAoCarro("03");
+              const falhasResp = await perguntarAoCarro("03", false);
               const currentErrors = contarErrosDTC(falhasResp);
               const savedFaultsStr = faultCountStorageKey ? await AsyncStorage.getItem(faultCountStorageKey) : null;
               const savedFaults = savedFaultsStr ? parseInt(savedFaultsStr) : 0;
@@ -258,9 +246,7 @@ export default function RealtimeScreen() {
             } catch (e) {}
           }
 
-        } catch (err) {
-          // Erro silencioso de leitura serial
-        }
+        } catch (err) {}
 
         if (isActive) {
           loopTimerRef.current = setTimeout(() => loopDeLeitura(), 1200);
@@ -285,7 +271,7 @@ export default function RealtimeScreen() {
           }
 
           try {
-            const checkConn = await perguntarAoCarro("010C");
+            const checkConn = await perguntarAoCarro("010C", false);
             if (checkConn && !String(checkConn).includes("ERR") && !String(checkConn).includes("TIMEOUT")) {
               setIsReading(true);
               setStatusKey('statusLendoDados');
@@ -317,18 +303,18 @@ export default function RealtimeScreen() {
             }
 
             setStatusKey('statusReiniciando');
-            await perguntarAoCarro("ATZ");
+            await perguntarAoCarro("ATZ", true);
             await new Promise(resolve => setTimeout(resolve, 1500));
 
             setStatusKey('statusNegociandoCan');
-            await perguntarAoCarro("ATE0");
-            await perguntarAoCarro("ATL0");
-            await perguntarAoCarro("ATS0");
-            await perguntarAoCarro("ATH0");
-            await perguntarAoCarro("ATSP0");
+            await perguntarAoCarro("ATE0", true);
+            await perguntarAoCarro("ATL0", true);
+            await perguntarAoCarro("ATS0", true);
+            await perguntarAoCarro("ATH0", true);
+            await perguntarAoCarro("ATSP0", true);
 
             setStatusKey('statusSincronizandoEcu');
-            await perguntarAoCarro("0100");
+            await perguntarAoCarro("0100", true);
             await new Promise(resolve => setTimeout(resolve, 1000));
 
             if (!isActive) return;

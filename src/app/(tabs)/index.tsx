@@ -30,6 +30,7 @@ import { router, useFocusEffect } from "expo-router";
 import { HealthCarHeader } from "@/components/HealthCarHeader";
 import { DtcTestSuiteModal } from "../../components/DtcTestSuiteModal";
 import { FuelChart } from "../../components/FuelChart";
+import { LatencyReportModal } from "../../components/LatencyReportModal";
 import { ScreenContainer } from "../../components/screen-container";
 
 import * as Notifications from 'expo-notifications';
@@ -37,6 +38,7 @@ import RNBluetoothClassic from "react-native-bluetooth-classic";
 import { useApp } from '../../contexts/AppContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { DEV_MODE_STORAGE_KEY, parseDtcResponse } from "../../utils/dtcParser";
+import { sendObdCommand } from "../../utils/obdTelemetryMetrics";
 
 import {
   atualizarDistanciaSessaoLocal,
@@ -86,6 +88,7 @@ export default function HomeScreen() {
 
   const [devMode, setDevMode] = useState(false);
   const [showDtcSuite, setShowDtcSuite] = useState(false);
+  const [showLatencyReport, setShowLatencyReport] = useState(false);
   const [dbStatus, setDbStatus] = useState<'ok' | 'error'>('ok');
   const [xrayLogs, setXrayLogs] = useState<{time: string, msg: string, type: 'info'|'success'|'error'|'warn'}[]>([]);
 
@@ -156,11 +159,22 @@ export default function HomeScreen() {
         const nextState = !prev;
         AsyncStorage.setItem(DEV_MODE_STORAGE_KEY, nextState ? '1' : '0').catch(() => {});
         showPill(nextState ? t('modoDevAtivado') : t('modoDevDesativado'), "info");
-        if (nextState) logXRay("Debug Session Started (Admin / H01 Unlocked).", "warn");
+        if (nextState) logXRay("Debug Session Started (Admin / H01 & H03 Unlocked).", "warn");
         return nextState;
       });
       tapCount.current = 0;
     }
+  };
+
+  const sendHomeCommand = async (command: string, isReconnect = false): Promise<string> => {
+    const res = await sendObdCommand({
+      command,
+      sessionId: ref_sessaoId.current,
+      isReconnect,
+      source: isReconnect ? 'home_init' : 'home_5000ms',
+      timeoutMs: 2500,
+    });
+    return res.raw;
   };
 
   useEffect(() => {
@@ -222,8 +236,9 @@ export default function HomeScreen() {
         let deveReconectar = false;
         try {
           await OBDBluetooth.pauseBackgroundPolling(true);
-          const checkConnection = await OBDBluetooth.sendCommand("AT");
-          if (checkConnection && !String(checkConnection).includes("ERR")) {
+          const checkConnection = await sendHomeCommand("AT", true);
+          const connStr = String(checkConnection || "").toUpperCase();
+          if (connStr && !connStr.includes("ERR") && !connStr.includes("TIMEOUT") && !connStr.includes("INCOMPLETO")) {
             if (veiculoSalvo.id) {
               const sessoes: any = await obterResumoSessoes(user.uid, veiculoSalvo.id);
               if (sessoes && sessoes.length > 0) {
@@ -295,9 +310,8 @@ export default function HomeScreen() {
 
   async function verificarFalhasEcu(notificarSeSubir = false) {
     try {
-      const { OBDBluetooth } = NativeModules;
       if (devMode) logXRay("Escaneando Central (ECU) por falhas pendentes...", "info");
-      const falhasResp = await OBDBluetooth.sendCommand("03");
+      const falhasResp = await sendHomeCommand("03", false);
       const currentErrors = contarErrosDTC(falhasResp);
 
       if (notificarSeSubir && currentErrors > 0) {
@@ -320,7 +334,6 @@ export default function HomeScreen() {
 
   async function sincronizarOdometroComEcu() {
     try {
-      const { OBDBluetooth } = NativeModules;
       if (!user?.uid) return;
       const veiculoReal: any = await obterVeiculoLocal(user.uid) ?? carroConfigurado;
       const odoReal = {
@@ -330,7 +343,7 @@ export default function HomeScreen() {
       };
 
       if (devMode) logXRay("Sincronizando Odômetro Virtual com VSS da ECU...", "info");
-      const respostaObd = await OBDBluetooth.sendCommand('0131');
+      const respostaObd = await sendHomeCommand('0131', false);
       const respLimpa = String(respostaObd || "").replace(/[\s>]/g, "").toUpperCase();
       const respostaValida = respLimpa.includes("4131");
 
@@ -445,11 +458,11 @@ export default function HomeScreen() {
 
         try {
           logXRay("Injetando comandos de inicialização (ATZ, ATE0, ATSP0)...", "info");
-          await OBDBluetooth.sendCommand("ATZ");
+          await sendHomeCommand("ATZ", true);
           await new Promise(resolve => setTimeout(resolve, 1000));
-          await OBDBluetooth.sendCommand("ATE0");
-          await OBDBluetooth.sendCommand("ATSP0");
-          await OBDBluetooth.sendCommand("0100");
+          await sendHomeCommand("ATE0", true);
+          await sendHomeCommand("ATSP0", true);
+          await sendHomeCommand("0100", true);
           await new Promise(resolve => setTimeout(resolve, 1000));
           logXRay("Protocolos de telemetria configurados.", "success");
 
@@ -582,8 +595,6 @@ export default function HomeScreen() {
             const sID = ref_sessaoId.current;
 
             try {
-              const { OBDBluetooth } = NativeModules;
-
               let rpmLido = 0; let tempLida = 0; let fuelLido = 0; let speedLido = 0;
               let currentKmDay = telemetry.kmDay;
               try {
@@ -596,7 +607,7 @@ export default function HomeScreen() {
 
               if (devMode) logXRay("Iniciando pool de leitura de sensores...", "info");
 
-              const respRPM = await OBDBluetooth.sendCommand("010C");
+              const respRPM = await sendHomeCommand("010C", false);
               const strRpm = String(respRPM).replace(/\s/g, "").toUpperCase();
 
               if (!strRpm || strRpm === ">" || strRpm.includes("ERROR") || strRpm.includes("NODATA") || strRpm.includes("TIMEOUT") || !strRpm.includes("410C")) {
@@ -613,7 +624,7 @@ export default function HomeScreen() {
               }
 
               try {
-                const respTemp = await OBDBluetooth.sendCommand("0105");
+                const respTemp = await sendHomeCommand("0105", false);
                 tempLida = parseHex(respTemp, "05");
                 if (tempLida > 0 && sID) {
                   if (user?.uid) await safeSave(sID, "0105", tempLida, "°C");
@@ -621,7 +632,7 @@ export default function HomeScreen() {
               } catch (e: any) {}
 
               try {
-                const respSpeed = await OBDBluetooth.sendCommand("010D");
+                const respSpeed = await sendHomeCommand("010D", false);
                 speedLido = parseHex(respSpeed, "0D");
                 if (speedLido >= 0 && !String(respSpeed).includes("ERROR") && !String(respSpeed).includes("TIMEOUT") && !String(respSpeed).includes("NODATA")) {
                   const deltaHours = 5000 / 3600000;
@@ -634,7 +645,7 @@ export default function HomeScreen() {
 
               try {
                 if (speedLido < 10 || fuelHistoryRef.current.length === 0) {
-                  const respFuel = await OBDBluetooth.sendCommand("012F");
+                  const respFuel = await sendHomeCommand("012F", false);
                   const rawFuel = parseHex(respFuel, "2F");
                   if (rawFuel > 0) {
                     fuelLido = rawFuel;
@@ -646,7 +657,7 @@ export default function HomeScreen() {
               let voltLido = 0;
               let statusBat = "batDesconhecido";
               try {
-                const respVolt = await OBDBluetooth.sendCommand("ATRV");
+                const respVolt = await sendHomeCommand("ATRV", false);
                 const match = String(respVolt).match(/[\d\.]+/);
                 if (match) {
                   voltLido = parseFloat(match[0]);
@@ -908,7 +919,7 @@ export default function HomeScreen() {
               ))}
             </ScrollView>
 
-            {/* Ferramentas Administrativas liberadas junto ao Raio-X (H01) */}
+            {/* Ferramentas Administrativas liberadas junto ao Raio-X (H01 e H03) */}
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
               <Pressable
                 onPress={() => {
@@ -960,6 +971,34 @@ export default function HomeScreen() {
                 </Text>
               </Pressable>
             </View>
+
+            <Pressable
+              onPress={() => {
+                logXRay('Abrindo Relatório de Latência e PIDs (H03)...', 'info');
+                setShowLatencyReport(true);
+              }}
+              style={({ pressed }) => [
+                {
+                  marginTop: 10,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 8,
+                  backgroundColor: cardColor,
+                  borderWidth: 1,
+                  borderColor: '#00B4FF',
+                  paddingVertical: 11,
+                  paddingHorizontal: 12,
+                  borderRadius: 12,
+                },
+                pressed && { opacity: 0.8 },
+              ]}
+            >
+              <MaterialCommunityIcons name="timer-outline" size={17} color="#00B4FF" />
+              <Text style={{ color: '#00B4FF', fontSize: 11, fontWeight: '800' }}>
+                Relatório de Latência e PIDs (H03)
+              </Text>
+            </Pressable>
           </View>
         )}
       </ScrollView>
@@ -1023,6 +1062,7 @@ export default function HomeScreen() {
       </Modal>
 
       <DtcTestSuiteModal visible={showDtcSuite} onClose={() => setShowDtcSuite(false)} />
+      <LatencyReportModal visible={showLatencyReport} onClose={() => setShowLatencyReport(false)} />
     </ScreenContainer>
   );
 }

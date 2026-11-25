@@ -15,6 +15,7 @@ import {
 
 import { useApp } from '@/contexts/AppContext';
 import { DtcTestResultRow, runDtcTestSuite } from '@/utils/dtcParser';
+import { getDeviceEnvironmentInfo } from '@/utils/obdTelemetryMetrics';
 
 interface DtcTestSuiteModalProps {
   visible: boolean;
@@ -41,9 +42,10 @@ export function DtcTestSuiteModal({ visible, onClose }: DtcTestSuiteModalProps) 
   const [executedAt, setExecutedAt] = useState<string>('');
   const [previewFormat, setPreviewFormat] = useState<'none' | 'txt' | 'csv'>('none');
 
+  const env = useMemo(() => getDeviceEnvironmentInfo(), []);
   const appVersion = Constants.expoConfig?.version ?? '1.0.0';
   const androidBuild = (Constants.expoConfig?.android as { versionCode?: number } | undefined)?.versionCode ?? 1;
-  const appBuildLabel = `HealthCar v${appVersion} (Build ${androidBuild}) · ${Platform.OS.toUpperCase()} ${Platform.Version}`;
+  const appBuildLabel = `HealthCar v${appVersion} (Build ${androidBuild}) · ${env.androidVersion}`;
 
   const executeSuite = () => {
     const run = runDtcTestSuite(language);
@@ -66,6 +68,7 @@ export function DtcTestSuiteModal({ visible, onClose }: DtcTestSuiteModalProps) 
     const header = [
       '=== HEALTHCAR - BATERIA DE TESTES DTC (OBD-II MODO 03 / H01) ===',
       `Versao/Build: ${appBuildLabel}`,
+      `Dispositivo:  ${env.deviceModel}`,
       `Executado em: ${executedAt}`,
       `Resultado: ${passedCount}/${results.length} PASS (${failedCount} FAIL)`,
       'Parser validado: src/utils/dtcParser.ts (parseDtcResponse)',
@@ -79,11 +82,11 @@ export function DtcTestSuiteModal({ visible, onClose }: DtcTestSuiteModalProps) 
         `  Obtido:       ${r.actualDisplay}`,
     );
     return [...header, ...body].join('\n');
-  }, [appBuildLabel, executedAt, passedCount, failedCount, results]);
+  }, [appBuildLabel, env.deviceModel, executedAt, passedCount, failedCount, results]);
 
   const csvReport = useMemo(() => {
     const meta = [
-      `# HealthCar DTC Test Suite (H01) - ${appBuildLabel} - ${executedAt} - ${passedCount}/${results.length} PASS`,
+      `# HealthCar DTC Test Suite (H01) - ${appBuildLabel} - ${env.deviceModel} - ${executedAt} - ${passedCount}/${results.length} PASS`,
       'ID,Caso,Bytes brutos,Esperado,Obtido,Status',
     ];
     const rows = results.map((r) =>
@@ -97,7 +100,7 @@ export function DtcTestSuiteModal({ visible, onClose }: DtcTestSuiteModalProps) 
       ].join(','),
     );
     return [...meta, ...rows].join('\n');
-  }, [appBuildLabel, executedAt, passedCount, results]);
+  }, [appBuildLabel, env.deviceModel, executedAt, passedCount, results]);
 
   const handleShare = async (format: 'txt' | 'csv') => {
     try {
